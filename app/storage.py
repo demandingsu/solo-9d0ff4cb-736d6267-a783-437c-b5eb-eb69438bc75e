@@ -4,17 +4,26 @@
 ========
 * 所有写操作（收图 / 标记）先写 WAL 并 fsync，成功后才向调用方返回。
 * 收图 = 两阶段事务：
-    BEGIN_ADD(seq,id,crc) -> 临时文件 rename 成最终文件（含目录 fsync）
-    -> 追加 COMMIT(seq) 并 fsync。
+    （事务内落 tmp 并 fsync）-> BEGIN_ADD(seq,id,crc)
+    -> 临时文件 rename 成最终文件（含目录 fsync）
+    -> 追加 COMMIT(seq) 并 fsync —— 原子提交点
+    -> 应用内存状态、清理被淘汰的旧图文件。
   标记 = 单帧原子操作 MARK(seq,id,marked)。
+* COMMIT 的 fsync 是唯一的原子提交点：提交点之前的崩溃由恢复流程回滚
+  （删 tmp / 孤儿 raw），提交点之后的崩溃由恢复流程按 COMMIT 记录重做
+  （补删被淘汰文件）。淘汰文件的 unlink 只发生在提交点之后，绝不会出现
+  “元数据在库而文件已删”的不可收敛窗口。
 * 崩溃恢复：
     - 有 BEGIN_ADD 无 COMMIT：事务未提交，删除临时文件，保留旧图与原标记；
     - 有 COMMIT：新图已就位，按帧内容淘汰旧图（删除旧文件），结果可重放；
     - 半写帧（CRC 不符 / 截断）视为日志结束点，原样截断，再次重启结果一致。
 * 容量：图像目录最多 62 张，其中最多 61 张标记（始终留至少 1 张可淘汰图）。
   满额收新图时淘汰最早入库（arrival 最小）的未标记图。
+* 暂存文件只在提交事务内、持锁状态下短暂存在（卷上任意时刻至多 1 个），
+  收流阶段不落盘：62 张在库时多路并发收图也不会顶破 64 MiB 卷预算。
 * 检查点：WAL 超过阈值时把内存状态原子快照为 index.json 并清空 WAL，
-  保证 WAL 文件本身有界，磁盘占用不随收图量增长。
+  保证 WAL 文件本身有界，磁盘占用不随收图量增长。检查点只是优化：
+  写失败（如卷临时紧张）仅记录日志，不影响已提交事务，下帧后重试。
 
 帧格式（小端）
 ==============
@@ -234,7 +243,10 @@ class ImageStore:
             return
 
         elif ftype == T_COMMIT:
-            (image_id, arrival, evicted_id, evicted_arrival,
+            # 字段顺序必须与 add_image 的 pack 完全一致：
+            # (arrival, image_id, evicted_id, ...)。先后乱序提交时
+            # arrival != image_id，错位会把事务应用到错误的图像上。
+            (arrival, image_id, evicted_id, evicted_arrival,
              evicted_marked, evicted_crc) = struct.unpack("<QII??I", payload)
             if image_id in self._images:
                 self._pending.pop(image_id, None)
@@ -297,15 +309,35 @@ class ImageStore:
     # WAL 基础操作
     # ------------------------------------------------------------------ #
     def _append_frame(self, ftype: int, payload: bytes) -> int:
-        """调用方持锁。追加一帧并 fsync，返回该帧序号。"""
+        """调用方持锁。追加一帧并 fsync，返回该帧序号。
+
+        写失败（如卷临时紧张）时把 WAL 截回帧起点并回退序号：绝不在
+        日志中间留下半帧——否则恢复时会把截点之后所有已提交帧一并丢弃。
+        """
+        start = self._wal_size
         self._wal_seq += 1
         seq = self._wal_seq
         crc = zlib.crc32(struct.pack("<BQ", ftype, seq) + payload) & 0xFFFFFFFF
-        self._wal.write(HEADER.pack(
-            WAL_MAGIC, WAL_VERSION, ftype, seq, len(payload), crc))
-        self._wal.write(payload)
-        self._wal.flush()
-        os.fsync(self._wal.fileno())
+        try:
+            self._wal.write(HEADER.pack(
+                WAL_MAGIC, WAL_VERSION, ftype, seq, len(payload), crc))
+            self._wal.write(payload)
+            self._wal.flush()
+            os.fsync(self._wal.fileno())
+        except OSError:
+            self._wal_seq -= 1
+            try:
+                self._wal.flush()
+            except OSError:
+                pass
+            try:
+                os.ftruncate(self._wal.fileno(), start)
+                os.fsync(self._wal.fileno())
+            except OSError:
+                log.error("wal truncate-back failed at %d", start,
+                          exc_info=True)
+            self._wal_size = start
+            raise
         self._wal_size += HEADER_SIZE + len(payload)
         return seq
 
@@ -314,6 +346,10 @@ class ImageStore:
 
         存在未提交的两阶段事务时绝不做检查点：否则崩溃后从快照恢复会
         丢失 pending 登记，使 WAL 里残留的 BEGIN_ADD/COMMIT 无法配对。
+
+        检查点只是控制 WAL 体积的优化，不是正确性所系：任何 OSError
+        （如卷临时紧张）都只记录日志并保留 WAL，下一帧之后自然重试，
+        绝不让已提交的事务因为快照写失败而对调用方报错。
         """
         if not force and self._wal_size < WAL_CHECKPOINT_THRESHOLD:
             return
@@ -329,20 +365,41 @@ class ImageStore:
             "wal_seq": self._wal_seq,
         }
         tmp_cp = os.path.join(self.data_dir, CHECKPOINT_NAME + ".tmp")
-        with open(tmp_cp, "w", encoding="utf-8") as fh:
-            json.dump(snap, fh, separators=(",", ":"))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.rename(tmp_cp, os.path.join(self.data_dir, CHECKPOINT_NAME))
-        _fsync_dir(self.data_dir)
-        # 清空 WAL
-        self._wal.close()
+        cp_path = os.path.join(self.data_dir, CHECKPOINT_NAME)
+        try:
+            with open(tmp_cp, "w", encoding="utf-8") as fh:
+                json.dump(snap, fh, separators=(",", ":"))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.rename(tmp_cp, cp_path)
+            _fsync_dir(self.data_dir)
+        except OSError:
+            # 快照失败：WAL 原样保留（重放幂等），下一帧后重试
+            log.warning("checkpoint snapshot failed; will retry",
+                        exc_info=True)
+            try:
+                if os.path.exists(tmp_cp):
+                    os.unlink(tmp_cp)
+            except OSError:
+                pass
+            return
+        # 清空 WAL；失败不致命（快照已生效，旧帧重放幂等）
         wal_path = os.path.join(self.data_dir, WAL_NAME)
-        with open(wal_path, "wb") as trunc:
-            trunc.flush()
-            os.fsync(trunc.fileno())
-        self._wal = open(wal_path, "ab")
-        self._wal_size = 0
+        try:
+            self._wal.close()
+            with open(wal_path, "wb") as trunc:
+                trunc.flush()
+                os.fsync(trunc.fileno())
+        except OSError:
+            log.warning("wal truncate after checkpoint failed",
+                        exc_info=True)
+        finally:
+            if self._wal is None or self._wal.closed:
+                self._wal = open(wal_path, "ab")
+            try:
+                self._wal_size = os.path.getsize(wal_path)
+            except OSError:
+                self._wal_size = 0
 
     # ------------------------------------------------------------------ #
     # 对外 API
@@ -357,9 +414,14 @@ class ImageStore:
     def add_image(self, image_id: int, content: bytes) -> ImageMeta:
         """提交一张图（两阶段 WAL 事务，落盘后才返回）。
 
-        调用方应已通过 reserve_id 拿到 id，并把完整字节流 fsync 到
-        对应的 .tmp 文件；本方法只做校验、WAL 事务与原子 rename。
-        失败由调用方清理临时文件。
+        调用方应已通过 reserve_id 拿到 id。临时文件可由调用方预先暂存
+        （img_<id>.tmp 已写齐并 fsync，单测走该路径）；若不存在，本方法
+        在事务内把 content 落盘为 tmp——持锁串行，卷上任意时刻至多一个
+        暂存文件，配合内存收流，多路并发收图也不会顶破卷预算。
+
+        提交顺序：BEGIN_ADD -> rename(tmp->raw) -> COMMIT+fsync（原子提交
+        点）-> 应用内存状态 -> 清理被淘汰文件。COMMIT 之前的崩溃由恢复流程
+        回滚，之后的崩溃按 COMMIT 记录重做，两个方向都收敛。
         """
         if len(content) != IMAGE_SIZE:
             raise StorageError(
@@ -370,60 +432,91 @@ class ImageStore:
             crc = zlib.crc32(content) & 0xFFFFFFFF
             tmp_path = _tmp_path(self.data_dir, image_id)
             final_path = _img_path(self.data_dir, image_id)
-            if not os.path.exists(tmp_path):
-                raise StorageError(f"staged file missing: {tmp_path}")
             if os.path.exists(final_path):
                 raise StorageError(f"final file already exists: {final_path}")
 
-            # 阶段 1：WAL 记 BEGIN_ADD 并 fsync（崩溃点 A 之后：可回滚）
-            self._append_frame(T_BEGIN_ADD, struct.pack("<II", image_id, crc))
-            self._pending[image_id] = crc
+            # 满额淘汰：先只读地选出 arrival 最小的未标记图（不改动状态），
+            # 容量类错误在任何磁盘写入之前抛出
+            victim = None
+            if len(self._images) >= MAX_IMAGES:
+                victim = min(
+                    (m for m in self._images.values() if not m.marked),
+                    key=lambda m: m.arrival,
+                    default=None,
+                )
+                if victim is None:
+                    # 62 张全被标记——受 61 标记上限保护不应发生
+                    raise CapacityError(
+                        "no unmarked image available to evict")
+            evicted_id = victim.id if victim is not None else 0
+            evicted_arrival = victim.arrival if victim is not None else 0
+            evicted_marked = victim.marked if victim is not None else False
+            evicted_crc = victim.crc32 if victim is not None else 0
+            arrival = self._arrival_counter + 1
+
+            committed = False
             try:
-                # 阶段 2：临时文件已由收流侧 fsync，rename 成最终文件（原子可见）
+                if not os.path.exists(tmp_path):
+                    # 事务内暂存：写齐并 fsync，随后 rename 原子可见
+                    with open(tmp_path, "wb") as fh:
+                        fh.write(content)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+
+                # 阶段 1：WAL 记 BEGIN_ADD 并 fsync（崩溃点 A 之后：可回滚）
+                self._append_frame(T_BEGIN_ADD,
+                                   struct.pack("<II", image_id, crc))
+                self._pending[image_id] = crc
+
+                # 阶段 2：临时文件 rename 成最终文件（原子可见，目录 fsync）
                 os.rename(tmp_path, final_path)
                 _fsync_dir(self.data_dir)
 
-                # 满额淘汰：选 arrival 最小的未标记图
-                evicted_id = 0
-                evicted_arrival = 0
-                evicted_marked = False
-                evicted_crc = 0
-                if len(self._images) >= MAX_IMAGES:
-                    victim = min(
-                        (m for m in self._images.values() if not m.marked),
-                        key=lambda m: m.arrival,
-                        default=None,
-                    )
-                    if victim is None:
-                        # 62 张全被标记——受 61 标记上限保护不应发生
-                        raise CapacityError(
-                            "no unmarked image available to evict")
-                    evicted_id = victim.id
-                    evicted_arrival = victim.arrival
-                    evicted_marked = victim.marked
-                    evicted_crc = victim.crc32
-                    del self._images[victim.id]
-                    victim_path = _img_path(self.data_dir, victim.id)
-                    if os.path.exists(victim_path):
-                        os.unlink(victim_path)
-                    _fsync_dir(self.data_dir)
-
-                self._arrival_counter += 1
-                arrival = self._arrival_counter
-                meta = ImageMeta(id=image_id, crc32=crc,
-                                 arrival=arrival, marked=False)
-                self._images[image_id] = meta
-
-                # 阶段 3：WAL 记 COMMIT 并 fsync —— 此后才对调用方报成功
+                # 阶段 3：WAL 记 COMMIT 并 fsync —— 原子提交点，
+                # 只有通过这里才对调用方报成功
                 self._append_frame(
                     T_COMMIT,
                     struct.pack("<QII??I", arrival, image_id, evicted_id,
                                 evicted_arrival, evicted_marked, evicted_crc))
+                committed = True
+
+                # 提交点之后才应用内存状态
+                self._arrival_counter = arrival
+                meta = ImageMeta(id=image_id, crc32=crc,
+                                 arrival=arrival, marked=False)
+                self._images[image_id] = meta
+                if victim is not None:
+                    del self._images[victim.id]
                 self._pending.pop(image_id, None)
             except BaseException:
-                # 事务失败：回滚内存登记，磁盘残留由恢复流程/调用方清理
+                # 事务失败：回滚内存登记；未提交的落盘残留尽力清理，
+                # 恢复流程（孤儿回收 / BEGIN 无 COMMIT 回滚）亦会收敛
                 self._pending.pop(image_id, None)
+                if not committed:
+                    for path in (tmp_path, final_path):
+                        try:
+                            if os.path.exists(path):
+                                os.unlink(path)
+                        except OSError:
+                            log.warning("rollback cleanup failed: %s", path,
+                                        exc_info=True)
+                    try:
+                        _fsync_dir(self.data_dir)
+                    except OSError:
+                        pass
                 raise
+
+            # 淘汰文件清理（best-effort）：崩溃或失败都由恢复流程按
+            # COMMIT 记录补删，两个方向都收敛
+            if evicted_id:
+                victim_path = _img_path(self.data_dir, evicted_id)
+                try:
+                    if os.path.exists(victim_path):
+                        os.unlink(victim_path)
+                        _fsync_dir(self.data_dir)
+                except OSError:
+                    log.warning("evicted file cleanup failed: %s",
+                                victim_path, exc_info=True)
 
             self._checkpoint_locked()
             return meta

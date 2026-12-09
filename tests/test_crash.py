@@ -291,5 +291,173 @@ class TestKillUnderBurst(CrashTestBase):
         self.assertLessEqual(dir_size(self.data), 64 * 1024 * 1024)
 
 
+class TestConcurrentIngestCrash(CrashTestBase):
+    """任务书场景：62 张在库时四路并发各传 1 MiB 原图。
+
+    - 全程卷占用（原图+WAL+检查点+暂存文件）<= 64 MiB；
+    - 一路没传完，另外三路也能收妥，已确认的图与标记强杀重启后都在；
+    - 未传完就断开的请求不引起淘汰；重启后无半传残留、可继续收图。
+    """
+
+    def _start_disk_sampler(self, peak: list, stop: threading.Event):
+        def sampler():
+            while not stop.is_set():
+                peak[0] = max(peak[0], dir_size(self.data))
+                time.sleep(0.02)
+        th = threading.Thread(target=sampler, daemon=True)
+        th.start()
+        return th
+
+    def _stalled_upload(self, n: int, chunk: int = 16 * 1024):
+        """裸连接只发一半请求体后保持不动（未传完）。返回 (socket, payload)。"""
+        payload = make_gray(n)
+        sock = socket.create_connection(("127.0.0.1", self.srv.port),
+                                        timeout=20)
+        sock.sendall(
+            f"POST /api/images HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"Content-Type: application/x-raw-gray\r\n"
+            f"Content-Length: {len(payload)}\r\n\r\n".encode())
+        for off in range(0, len(payload) // 2, chunk):
+            sock.sendall(payload[off:off + chunk])
+        return sock, payload
+
+    def _fast_upload(self, results: dict, tag: str, n: int):
+        payload = make_gray(n)
+        st, body = http("POST", f"{self.srv.base}/api/images", body=payload,
+                        headers={"Content-Type": "application/x-raw-gray"})
+        results[tag] = (st, body, payload)
+
+    def test_stalled_one_does_not_block_others_and_survives_kill(self):
+        peak = [0]
+        stop = threading.Event()
+        self._start_disk_sampler(peak, stop)
+
+        metas = self.fill_to_cap(mark_first=3)
+        marked_ids = {m["id"] for m in metas[:3]}
+
+        # U1 先开传但永远传不完；U2-U4 随后并发上传
+        stalled_sock, _ = self._stalled_upload(6000)
+        results: dict = {}
+        threads = [threading.Thread(target=self._fast_upload,
+                                    args=(results, f"U{k}", 6000 + k))
+                   for k in (1, 2, 3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+
+        # 一路没传完，另外三路也能收妥
+        self.assertEqual({k: v[0] for k, v in results.items()},
+                         {"U1": 201, "U2": 201, "U3": 201})
+        confirmed = {k: (v[1]["image"]["id"], v[2])
+                     for k, v in results.items()}
+
+        # 质检员仍能从留图页打开和标记在库原图
+        _, body = http("GET", f"{self.srv.base}/api/images")
+        self.assertEqual(body["stats"]["count"], MAX_IMAGES)
+        new_mark = next(iter(confirmed.values()))[0]
+        st, body = http("POST",
+                        f"{self.srv.base}/api/images/{new_mark}/mark",
+                        {"marked": True})
+        self.assertEqual(st, 200, body)
+        marked_ids.add(new_mark)
+        for image_id, payload in confirmed.values():
+            self.assertEqual(fetch_raw_bytes(self.srv, image_id), payload)
+
+        # 未传完的请求不引起淘汰：目录与三路上传完成时一致
+        _, body = http("GET", f"{self.srv.base}/api/images")
+        alive_before = {m["id"] for m in body["images"]}
+        self.assertEqual(len(alive_before), MAX_IMAGES)
+        for image_id, _ in confirmed.values():
+            self.assertIn(image_id, alive_before)
+
+        # 强杀（U1 仍挂着）-> 同卷重启
+        self.srv.kill9()
+        stalled_sock.close()
+        stop.set()
+        self.srv.start()
+
+        body = assert_content_matches(self, self.srv)
+        alive = {m["id"]: m for m in body["images"]}
+        # 已确认且未淘汰的原图仍完整可读
+        for image_id, payload in confirmed.values():
+            self.assertIn(image_id, alive, "已 201 确认的图必须在库")
+            self.assertEqual(fetch_raw_bytes(self.srv, image_id), payload)
+        # 已确认的标记仍生效
+        self.assertEqual(
+            {m["id"] for m in body["images"] if m["marked"]}, marked_ids)
+        # 半传文件已清理，未传完的请求没有留下任何痕迹
+        self.assertEqual({m["id"] for m in body["images"]}, alive_before)
+        assert_clean_layout(self, self.data)
+        self.assertLessEqual(peak[0], 64 * 1024 * 1024)
+        self.assertLessEqual(dir_size(self.data), 64 * 1024 * 1024)
+
+        # 重启后也能继续收图
+        st, body = http("POST", f"{self.srv.base}/api/images",
+                        body=make_gray(7000),
+                        headers={"Content-Type": "application/x-raw-gray"})
+        self.assertEqual(st, 201, body)
+
+    def test_four_completed_uploads_all_stored_under_budget(self):
+        peak = [0]
+        stop = threading.Event()
+        self._start_disk_sampler(peak, stop)
+
+        metas = self.fill_to_cap(mark_first=3)
+        # fill_to_cap 返回的是上传时的快照（marked 未回写），以最新列表为准
+        _, body = http("GET", f"{self.srv.base}/api/images")
+        earliest_unmarked = [m["id"] for m in body["images"]
+                             if not m["marked"]][:4]
+
+        # 四路都传完：全部入库，仍淘汰最早入库的未标记图
+        results: dict = {}
+        threads = [threading.Thread(target=self._fast_upload,
+                                    args=(results, f"U{k}", 8000 + k))
+                   for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        stop.set()
+
+        self.assertEqual([v[0] for v in results.values()], [201] * 4)
+        new_ids = {v[1]["image"]["id"] for v in results.values()}
+        _, body = http("GET", f"{self.srv.base}/api/images")
+        alive = {m["id"] for m in body["images"]}
+        self.assertEqual(len(alive), MAX_IMAGES)
+        self.assertTrue(new_ids <= alive)
+        for old_id in earliest_unmarked:
+            self.assertNotIn(old_id, alive, "最早入库的未标记图应被淘汰")
+        body = assert_content_matches(self, self.srv)
+        self.assertEqual(body["stats"]["count"], MAX_IMAGES)
+        self.assertLessEqual(peak[0], 64 * 1024 * 1024)
+
+        # 强杀重启后四张仍全部在库且内容完整
+        self.srv.restart(sig=9)
+        body = assert_content_matches(self, self.srv)
+        alive = {m["id"] for m in body["images"]}
+        self.assertTrue(new_ids <= alive)
+        for tag, (st, b, payload) in results.items():
+            self.assertEqual(
+                fetch_raw_bytes(self.srv, b["image"]["id"]), payload)
+        assert_clean_layout(self, self.data)
+
+    def test_disconnected_upload_causes_no_eviction(self):
+        self.fill_to_cap(mark_first=0)
+        before = fingerprint(self.srv)
+
+        # 传一半就断开
+        sock, _ = self._stalled_upload(9000)
+        sock.close()
+        time.sleep(0.5)                      # 等服务端处理断连
+
+        # 目录不变、无新图、无淘汰、无暂存残留
+        self.assertEqual(fingerprint(self.srv), before)
+        self.assertEqual(
+            [f for f in list_data_files(self.data) if f.endswith(".tmp")],
+            [])
+        self.assertLessEqual(dir_size(self.data), 64 * 1024 * 1024)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

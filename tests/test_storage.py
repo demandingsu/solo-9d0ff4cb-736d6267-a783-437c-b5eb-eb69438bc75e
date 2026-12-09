@@ -188,6 +188,72 @@ class TestMarkOrdering(StoreTestBase):
             MAX_MARKED)
 
 
+class TestOutOfOrderCommit(StoreTestBase):
+    """乱序提交（先开传的晚入库 -> arrival != id）的恢复正确性。
+
+    回归：T_COMMIT 帧打包顺序为 (arrival, image_id, ...)，重放解包必须与
+    之一致；否则并发收图乱序提交后，重启会把事务应用到错误的图像上，
+    已确认的图丢失。
+    """
+
+    def commit_staged(self, image_id: int, n: int):
+        payload = payload_img(n)
+        tmp = Path(self.store.data_dir) / f"img_{image_id:08d}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return self.store.add_image(image_id, payload)
+
+    def test_out_of_order_commit_recovers_after_reopen(self):
+        id_a = self.store.reserve_id()          # 先开传
+        id_b = self.store.reserve_id()
+        # 后预留的先入库：arrival(b) < arrival(a) 且 id_b > id_a
+        mb = self.commit_staged(id_b, 21)
+        ma = self.commit_staged(id_a, 22)
+        self.assertLess(mb.arrival, ma.arrival)
+        self.assertGreater(id_b, id_a)
+
+        fp = self.store.data_hash()
+        self.reopen()
+        self.assertEqual(self.store.data_hash(), fp)
+        metas = {m.id: m for m in self.store.list_images()}
+        self.assertEqual(set(metas), {id_a, id_b})
+        self.assertEqual(metas[id_a].arrival, ma.arrival)
+        self.assertEqual(metas[id_b].arrival, mb.arrival)
+        self.assertEqual(Path(self.store.path_of(id_a)).read_bytes(),
+                         payload_img(22))
+        self.assertEqual(Path(self.store.path_of(id_b)).read_bytes(),
+                         payload_img(21))
+
+    def test_out_of_order_commit_with_eviction_recovers(self):
+        for n in range(MAX_IMAGES):
+            self.add(n)
+        first_ids = {m.id for m in self.store.list_images()[:4]}
+
+        # 模拟四路并发：先预留四个 id，再乱序提交（先开传的晚入库）
+        ids = [self.store.reserve_id() for _ in range(4)]
+        arrivals = {}
+        for k, image_id in enumerate((ids[1], ids[3], ids[0], ids[2])):
+            arrivals[image_id] = self.commit_staged(image_id, 100 + k).arrival
+
+        fp = self.store.data_hash()
+        self.reopen()
+        self.assertEqual(self.store.data_hash(), fp)
+        metas = {m.id: m for m in self.store.list_images()}
+        self.assertEqual(len(metas), MAX_IMAGES)
+        # 四张新图全部在库，arrival 与提交顺序一致
+        for image_id in ids:
+            self.assertIn(image_id, metas)
+            self.assertEqual(metas[image_id].arrival, arrivals[image_id])
+        # 最早入库的 4 张未标记图已被淘汰
+        for old_id in first_ids:
+            self.assertNotIn(old_id, metas)
+        # 再次重启结果一致
+        self.reopen()
+        self.assertEqual(self.store.data_hash(), fp)
+
+
 class TestCheckpoint(StoreTestBase):
     def test_checkpoint_bounds_wal_and_replays(self):
         for n in range(200):

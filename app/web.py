@@ -7,7 +7,7 @@ GET  /healthz              存活探针
 GET  /api/state            容量统计
 GET  /api/images           在库图像列表（按入库顺序）
 GET  /api/images/<id>/raw  打开/下载 1024x1024 8 位灰度原图
-POST /api/images           收图：body 即 1 MiB 原始灰度字节（流式落临时文件）
+POST /api/images           收图：body 即 1 MiB 原始灰度字节（内存暂存，提交事务内落盘）
 POST /api/images/<id>/mark 标记/取消标记，JSON: {"marked": true|false}
 """
 
@@ -81,7 +81,7 @@ def create_app(data_dir: str | None = None) -> tuple[Flask, ImageStore]:
         resp.headers["X-Image-Marked"] = "1" if meta.marked else "0"
         return resp
 
-    # ---------------- 收图（流式，不把整图长期驻留内存） ----------------
+    # ---------------- 收图（内存暂存，卷上不为未提交的图落暂存文件） ----------------
     @app.post("/api/images")
     def api_upload():
         # 先按声明长度挡掉明显非法的请求
@@ -93,46 +93,40 @@ def create_app(data_dir: str | None = None) -> tuple[Flask, ImageStore]:
                 code="bad_size"), 400
 
         image_id = store.reserve_id()
-        tmp_path = os.path.join(
-            app.config["DATA_DIR"], f"img_{image_id:08d}.tmp")
-        total = 0
+        # 收流全程在内存暂存（每连接至多 1 MiB，并发数受服务线程数约束）：
+        # 卷上不为未提交的图保留暂存文件，62 张在库时多路并发也不会顶破
+        # 64 MiB 预算；未传完就断开的请求不留任何磁盘痕迹，更不会触发淘汰。
+        buf = bytearray()
         try:
-            with open(tmp_path, "wb") as fh:
-                while True:
-                    chunk = request.stream.read(UPLOAD_CHUNK)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > IMAGE_SIZE:
-                        return jsonify(
-                            error="图像超过 1 MiB，已拒收",
-                            code="bad_size"), 400
-                    fh.write(chunk)
-                fh.flush()
-                os.fsync(fh.fileno())
-            if total != IMAGE_SIZE:
-                return jsonify(
-                    error=(f"原图必须是 {IMAGE_SIZE} 字节，实际 {total} 字节"),
-                    code="bad_size"), 400
+            while True:
+                chunk = request.stream.read(UPLOAD_CHUNK)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > IMAGE_SIZE:
+                    return jsonify(
+                        error="图像超过 1 MiB，已拒收",
+                        code="bad_size"), 400
+        except Exception:                       # 客户端中途断开等
+            return jsonify(
+                error="请求体读取中断，图像未收妥",
+                code="bad_size"), 400
+        if len(buf) != IMAGE_SIZE:
+            return jsonify(
+                error=(f"原图必须是 {IMAGE_SIZE} 字节，实际 {len(buf)} 字节"),
+                code="bad_size"), 400
 
-            with open(tmp_path, "rb") as fh:
-                content = fh.read()             # 提交瞬间持有 1 MiB
-            try:
-                meta = store.add_image(image_id, content)
-            except CapacityError as exc:
-                return jsonify(error=str(exc), code="capacity"), 409
-            except StorageError as exc:
-                return jsonify(error=str(exc), code="storage"), 500
-            finally:
-                del content
-            return jsonify(image=meta.to_dict(), stats=store.stats()), 201
+        content = bytes(buf)
+        del buf
+        try:
+            meta = store.add_image(image_id, content)
+        except CapacityError as exc:
+            return jsonify(error=str(exc), code="capacity"), 409
+        except StorageError as exc:
+            return jsonify(error=str(exc), code="storage"), 500
         finally:
-            # 任何失败路径都不留下临时文件
-            if os.path.exists(tmp_path):
-                try:
-                    store.discard_tmp(image_id)
-                except OSError:
-                    log.exception("cleanup tmp failed: %s", tmp_path)
+            del content
+        return jsonify(image=meta.to_dict(), stats=store.stats()), 201
 
     # ---------------- 标记 / 取消标记 ----------------
     @app.post("/api/images/<int:image_id>/mark")
