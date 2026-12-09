@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>显微留图 · 复判标记台</title>
+<style>
+  :root { --bd:#d7dbe0; --bg:#f5f7fa; --pri:#2563eb; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:#1f2937; }
+  header { padding:14px 20px; background:#fff; border-bottom:1px solid var(--bd);
+           display:flex; align-items:center; gap:18px; flex-wrap:wrap; }
+  h1 { font-size:17px; margin:0; }
+  .stat { font-variant-numeric:tabular-nums; color:#374151; }
+  .stat b { font-size:16px; }
+  .bar { width:180px; height:8px; background:#e5e7eb; border-radius:4px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--pri); width:0; }
+  button { font:inherit; border:1px solid var(--bd); background:#fff; padding:6px 12px;
+           border-radius:6px; cursor:pointer; }
+  button:hover { border-color:var(--pri); color:var(--pri); }
+  main { padding:18px 20px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr));
+          gap:14px; }
+  .card { background:#fff; border:1px solid var(--bd); border-radius:10px; padding:10px;
+          position:relative; }
+  .card.marked { border-color:#dc2626; box-shadow:0 0 0 1px #dc2626 inset; }
+  .card canvas { width:100%; height:auto; image-rendering:pixelated;
+                 border-radius:6px; background:#000; cursor:zoom-in; }
+  .meta { display:flex; justify-content:space-between; margin:8px 2px 6px;
+          font-size:12px; color:#6b7280; font-variant-numeric:tabular-nums; }
+  .badge { position:absolute; top:14px; left:14px; background:#dc2626; color:#fff;
+           font-size:12px; padding:2px 8px; border-radius:999px; }
+  .actions { display:flex; gap:8px; }
+  .actions button { flex:1; }
+  .actions .on { background:#dc2626; border-color:#dc2626; color:#fff; }
+  .empty { color:#6b7280; padding:40px; text-align:center; }
+  #toast { position:fixed; right:20px; bottom:20px; max-width:380px; display:none;
+           background:#111827; color:#fff; padding:12px 16px; border-radius:8px;
+           box-shadow:0 6px 24px rgba(0,0,0,.25); white-space:pre-wrap; z-index:30; }
+  #toast.warn { background:var(--warn); }
+  #modal { position:fixed; inset:0; background:rgba(0,0,0,.72); display:none;
+           align-items:center; justify-content:center; z-index:20; }
+  #modal canvas { max-width:92vw; max-height:92vh; image-rendering:pixelated;
+                  background:#000; }
+  #modal .x { position:absolute; top:16px; right:22px; color:#fff; font-size:28px;
+              cursor:pointer; }
+</style>
+</head>
+<body>
+<header>
+  <h1>显微留图 · 复判标记台</h1>
+  <span class="stat">在库 <b id="c-count">0</b>/{{ max_images }}</span>
+  <span class="stat">已标记 <b id="c-marked">0</b>/{{ max_marked }}</span>
+  <div class="bar"><i id="c-bar"></i></div>
+  <span class="stat" id="c-hint">满额后新图自动淘汰最早入库的未标记图</span>
+  <button id="btn-refresh">刷新</button>
+  <label class="stat"><input type="checkbox" id="auto" checked> 3 秒自动刷新</label>
+</header>
+<main>
+  <div id="grid" class="grid"></div>
+  <div id="empty" class="empty" style="display:none">暂无留图，等待相机送图…</div>
+</main>
+<div id="toast"></div>
+<div id="modal"><span class="x" id="modal-x">×</span><canvas id="modal-cv"
+  width="1024" height="1024"></canvas></div>
+
+<script>
+const SIDE = 1024, THUMB = 150;
+const grid = document.getElementById('grid');
+const toastEl = document.getElementById('toast');
+let toastTimer = null;
+
+function toast(msg, warn) {
+  toastEl.textContent = msg;
+  toastEl.className = warn ? 'warn' : '';
+  toastEl.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.style.display = 'none', 4200);
+}
+
+// 从 1 MiB 灰度字节做最近邻降采样，只保留小尺寸 ImageData，避免 62 张全分辨率驻留
+function paintGray(canvas, buf, side) {
+  canvas.width = side; canvas.height = side;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(side, side);
+  const step = SIDE / side;
+  for (let y = 0; y < side; y++) {
+    const sy = Math.min(SIDE - 1, Math.floor(y * step));
+    for (let x = 0; x < side; x++) {
+      const sx = Math.min(SIDE - 1, Math.floor(x * step));
+      const v = buf[sy * SIDE + sx];
+      const p = (y * side + x) * 4;
+      img.data[p] = img.data[p+1] = img.data[p+2] = v;
+      img.data[p+3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+async function fetchRaw(id) {
+  const r = await fetch(`/api/images/${id}/raw`);
+  if (!r.ok) throw new Error((await r.json()).error || '原图读取失败');
+  if (Number(r.headers.get('Content-Length')) !== SIDE * SIDE)
+    throw new Error('原图长度异常');
+  return new Uint8Array(await r.arrayBuffer());
+}
+
+async function mark(id, marked) {
+  const r = await fetch(`/api/images/${id}/mark`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({marked})
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 404) toast(data.error || '该图已淘汰，请重新选择', true);
+    else toast(data.error || '操作失败', true);
+    return false;
+  }
+  toast(marked ? `#${id} 已标记保留` : `#${id} 已取消标记`);
+  return true;
+}
+
+async function openFull(id) {
+  try {
+    const buf = await fetchRaw(id);
+    const modal = document.getElementById('modal');
+    paintGray(document.getElementById('modal-cv'), buf, SIDE);
+    modal.style.display = 'flex';
+  } catch (e) { toast(e.message + '（图可能已淘汰，请重新选择）', true); }
+}
+document.getElementById('modal-x').onclick =
+  () => document.getElementById('modal').style.display = 'none';
+document.getElementById('modal').onclick = e => {
+  if (e.target.id === 'modal') e.target.style.display = 'none';
+};
+
+async function refresh() {
+  let data;
+  try {
+    const r = await fetch('/api/images');
+    data = await r.json();
+  } catch (e) { toast('服务不可达：' + e.message, true); return; }
+
+  const {images, stats} = data;
+  document.getElementById('c-count').textContent = stats.count;
+  document.getElementById('c-marked').textContent = stats.marked;
+  document.getElementById('c-bar').style.width =
+    (stats.count / stats.max_images * 100) + '%';
+  document.getElementById('empty').style.display = images.length ? 'none' : 'block';
+
+  const known = new Set(images.map(m => m.id));
+  for (const node of [...grid.children])
+    if (!known.has(Number(node.dataset.id))) node.remove();
+
+  for (const meta of images) {
+    let card = grid.querySelector(`[data-id="${meta.id}"]`);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'card';
+      card.dataset.id = meta.id;
+      card.innerHTML =
+        (meta.marked ? '<span class="badge">保留</span>' : '') +
+        `<canvas title="点击打开原图"></canvas>
+         <div class="meta"><span>#${meta.id}</span>
+           <span>入库序 ${meta.arrival}</span></div>
+         <div class="actions">
+           <button class="mk">${meta.marked ? '取消标记' : '标记保留'}</button>
+         </div>`;
+      const cv = card.querySelector('canvas');
+      card.querySelector('.mk').onclick = async () => {
+        const nowMarked = card.classList.contains('marked');
+        if (await mark(meta.id, !nowMarked)) refresh();
+      };
+      cv.onclick = () => openFull(meta.id);
+      grid.appendChild(card);
+      fetchRaw(meta.id)
+        .then(buf => paintGray(cv, buf, THUMB))
+        .catch(e => toast(`#${meta.id} 缩略图失败：${e.message}`, true));
+    }
+    card.classList.toggle('marked', meta.marked);
+    const badge = card.querySelector('.badge');
+    if (meta.marked && !badge)
+      card.insertAdjacentHTML('afterbegin', '<span class="badge">保留</span>');
+    if (!meta.marked && badge) badge.remove();
+    card.querySelector('.mk').textContent = meta.marked ? '取消标记' : '标记保留';
+    card.querySelector('.mk').classList.toggle('on', meta.marked);
+  }
+}
+
+document.getElementById('btn-refresh').onclick = refresh;
+setInterval(() => { if (document.getElementById('auto').checked) refresh(); }, 3000);
+refresh();
+</script>
+</body>
+</html>

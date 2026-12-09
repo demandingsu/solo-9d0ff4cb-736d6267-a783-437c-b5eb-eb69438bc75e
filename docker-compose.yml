@@ -1,0 +1,26 @@
+services:
+  retention:
+    build: .
+    image: microscope-retention:latest
+    container_name: microscope-retention
+    ports:
+      - "8000:8000"
+    environment:
+      RETENTION_DATA: /data
+      PORT: "8000"
+      WEB_THREADS: "8"
+      LOG_LEVEL: INFO
+    volumes:
+      # 同卷挂载：rename(2) 与目录 fsync 的崩溃恢复语义才成立
+      - retention-data:/data
+    restart: unless-stopped
+    # 不设置内存限额以外的约束；验收要求峰值 RSS 增量 <= 24 MiB
+    mem_reservation: "96m"
+    logging:
+      driver: json-file
+      options:
+        max-size: "8m"
+        max-file: "2"
+
+volumes:
+  retention-data:
